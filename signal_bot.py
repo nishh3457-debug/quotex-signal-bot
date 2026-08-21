@@ -2,6 +2,9 @@ import csv
 from datetime import datetime
 import json
 import os
+from threading import Thread
+
+from flask import Flask
 import pandas as pd
 import requests
 import ta
@@ -10,19 +13,28 @@ import websocket
 # ==========================================
 # CONFIGURATION
 # ==========================================
-TELEGRAM_BOT_TOKEN = "8778948537:AAFiwnIw4p0NfOiHQ06SqNi9ZjK_1cAC4Ek"
-TELEGRAM_CHAT_ID = "1828530991"
+TELEGRAM_BOT_TOKEN = os.getenv(
+    "TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN_HERE"
+)
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID_HERE")
 
-SYMBOL = "EURUSD"
+SYMBOLS = ["eurusd", "btcusdt", "ethusdt"]
 TIMEFRAME = "1m"
 CSV_FILE = "trading_log.csv"
 
-candles = []
+candles = {s: [] for s in SYMBOLS}
 trade_counter = 1
 session_signals = 0
-pre_alert_sent = False
+pre_alert_sent = {s: False for s in SYMBOLS}
 
-# Ensure CSV File Exists with Headers
+app = Flask(__name__)
+
+
+@app.route("/")
+def home():
+    return "Quotex Signal Engine Live 24/7!"
+
+
 if not os.path.exists(CSV_FILE):
     with open(CSV_FILE, mode="w", newline="") as file:
         writer = csv.writer(file)
@@ -41,27 +53,22 @@ if not os.path.exists(CSV_FILE):
 
 
 def calculate_session_winrate():
-    """Reads CSV to calculate total wins, losses, and win rate percentage."""
     if not os.path.exists(CSV_FILE):
         return "0/0 (0%)"
-
     try:
         df = pd.read_csv(CSV_FILE)
         wins = len(df[df["Outcome"] == "WIN"])
         losses = len(df[df["Outcome"] == "LOSS"])
-        total_decided = wins + losses
-
-        if total_decided == 0:
+        total = wins + losses
+        if total == 0:
             return "0 Wins, 0 Losses (0.0% Win Rate)"
-
-        winrate = (wins / total_decided) * 100
+        winrate = (wins / total) * 100
         return f"{wins}W - {losses}L ({winrate:.1f}% Win Rate)"
     except Exception:
         return "N/A"
 
 
 def log_signal_to_csv(trade_id, timestamp, symbol, direction, price, rsi, macd):
-    """Logs initial trade data to CSV."""
     with open(CSV_FILE, mode="a", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(
@@ -79,10 +86,8 @@ def log_signal_to_csv(trade_id, timestamp, symbol, direction, price, rsi, macd):
 
 
 def send_telegram_prealert(pair, direction):
-    """Sends a fast heads-up alert before candle close."""
     signal_type = "CALL / UP" if direction == "UP" else "PUT / DOWN"
-    message = f"⚡ PRE-ALERT: Get ready for a {signal_type} entry on {pair} in 15 seconds!"
-
+    message = f"⚡ PRE-ALERT ({pair.upper()}): Get ready for a {signal_type} entry in 15s!"
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
     try:
@@ -92,14 +97,13 @@ def send_telegram_prealert(pair, direction):
 
 
 def send_telegram_signal(trade_id, pair, direction, price, rsi, macd, reasoning):
-    """Sends signal with interactive buttons and current live stats."""
     signal_type = "CALL / UP" if direction == "UP" else "PUT / DOWN"
     stats_summary = calculate_session_winrate()
 
     message = f"""
 NEW SIGNAL DETECTED #{trade_id}
 
-Asset: {pair}
+Asset: {pair.upper()}
 Entry Price: {price}
 Expiry: 1 Minute
 Direction: {signal_type}
@@ -115,7 +119,6 @@ Current Log Stats: {stats_summary}
 Open Quotex now and place trade!
 """
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-
     reply_markup = {
         "inline_keyboard": [
             [
@@ -124,7 +127,6 @@ Open Quotex now and place trade!
             ]
         ]
     }
-
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
@@ -135,15 +137,14 @@ Open Quotex now and place trade!
         response = requests.post(url, json=payload)
         res_data = response.json()
         if res_data.get("ok"):
-            print(f"[+] Signal #{trade_id} sent! (Session Total: {session_signals})")
+            print(f"[+] Signal #{trade_id} [{pair.upper()}] sent successfully!")
         else:
             print(f"[-] Telegram API Error: {res_data.get('description')}")
     except Exception as e:
         print(f"[-] Dispatch error: {e}")
 
 
-def process_signals(df, is_candle_closed):
-    """Calculates confluence strategy, handles pre-alerts, and logs session count."""
+def process_signals(symbol, df, is_candle_closed):
     global trade_counter, pre_alert_sent, session_signals
 
     bb = ta.volatility.BollingerBands(close=df["close"], window=20, window_dev=2)
@@ -176,16 +177,14 @@ def process_signals(df, is_candle_closed):
         and latest["rsi"] > 50
     )
 
-    # 1. Check for Pre-Alert during live candle
-    if not is_candle_closed and not pre_alert_sent:
+    if not is_candle_closed and not pre_alert_sent[symbol]:
         if buy_confluence:
-            send_telegram_prealert(SYMBOL, "UP")
-            pre_alert_sent = True
+            send_telegram_prealert(symbol, "UP")
+            pre_alert_sent[symbol] = True
         elif sell_confluence:
-            send_telegram_prealert(SYMBOL, "DOWN")
-            pre_alert_sent = True
+            send_telegram_prealert(symbol, "DOWN")
+            pre_alert_sent[symbol] = True
 
-    # 2. Main Signal Dispatch on Candle Close
     if is_candle_closed:
         if buy_confluence:
             session_signals += 1
@@ -193,7 +192,7 @@ def process_signals(df, is_candle_closed):
             log_signal_to_csv(
                 trade_counter,
                 now_str,
-                SYMBOL,
+                symbol.upper(),
                 "UP",
                 latest["close"],
                 latest["rsi"],
@@ -201,7 +200,7 @@ def process_signals(df, is_candle_closed):
             )
             send_telegram_signal(
                 trade_counter,
-                SYMBOL,
+                symbol,
                 "UP",
                 latest["close"],
                 latest["rsi"],
@@ -216,7 +215,7 @@ def process_signals(df, is_candle_closed):
             log_signal_to_csv(
                 trade_counter,
                 now_str,
-                SYMBOL,
+                symbol.upper(),
                 "DOWN",
                 latest["close"],
                 latest["rsi"],
@@ -224,7 +223,7 @@ def process_signals(df, is_candle_closed):
             )
             send_telegram_signal(
                 trade_counter,
-                SYMBOL,
+                symbol,
                 "DOWN",
                 latest["close"],
                 latest["rsi"],
@@ -233,16 +232,14 @@ def process_signals(df, is_candle_closed):
             )
             trade_counter += 1
 
-        # Reset pre-alert status for next candle
-        pre_alert_sent = False
+        pre_alert_sent[symbol] = False
 
 
 def on_message(ws, message):
-    global candles
     data = json.loads(message)
-
     if "k" in data:
         kline = data["k"]
+        sym = kline["s"].lower()
         is_closed = kline["x"]
 
         candle = {
@@ -254,26 +251,30 @@ def on_message(ws, message):
             "volume": float(kline["v"]),
         }
 
-        temp_candles = candles.copy()
+        temp_candles = candles[sym].copy()
         temp_candles.append(candle)
 
         if len(temp_candles) >= 30:
             df = pd.DataFrame(temp_candles)
-            process_signals(df, is_candle_closed=is_closed)
+            process_signals(sym, df, is_candle_closed=is_closed)
 
         if is_closed:
-            candles.append(candle)
-            print(f"[{SYMBOL}] Candle Closed: {candle['close']}")
-            if len(candles) > 100:
-                candles.pop(0)
+            candles[sym].append(candle)
+            if len(candles[sym]) > 100:
+                candles[sym].pop(0)
 
 
-def run_bot():
-    stream_url = f"wss://stream.binance.com:9443/ws/{SYMBOL.lower()}usdt@kline_{TIMEFRAME}"
+def start_websocket():
+    streams = "/".join([f"{s}@kline_{TIMEFRAME}" for s in SYMBOLS])
+    stream_url = f"wss://stream.binance.com:9443/ws/{streams}"
     ws = websocket.WebSocketApp(stream_url, on_message=on_message)
-    print(f"[*] Signal Engine Live for {SYMBOL}. Logs saving to {CSV_FILE}...")
+    print(f"[*] Signal Engine Live for {SYMBOLS}...")
     ws.run_forever()
 
 
+# Automatically start background engine when Gunicorn imports this module
+Thread(target=start_websocket, daemon=True).start()
+
 if __name__ == "__main__":
-    run_bot()
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
