@@ -1,0 +1,6 @@
+pandas
+ta
+requests
+websocket-client
+flask
+gunicorn
